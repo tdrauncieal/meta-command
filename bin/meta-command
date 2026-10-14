@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+
+# =============================================================================
+# Name: meta-command
+# Description: Auto-evolving meta-command script powered by symlinks.
+#              Replaces '/' with '¨' while preserving '@' for connection strings.
+#              Supports raw spaces, single quotes ('...'), input redirection
+#              ('<'), URL query characters ('&', '?'), and full backward
+#              compatibility with older formats ('\_', '++', '%2F', '@', ' ').
+# =============================================================================
+
+set -euo pipefail
+
+SCRIPT_REAL="$(readlink -f "$0")"
+SCRIPT_PATH="$(command -v "$0" 2>/dev/null || readlink -f "$0")"
+
+# -----------------------------------------------------------------------------
+# Function: show_help
+# Displays usage instructions and documentation in the terminal.
+# -----------------------------------------------------------------------------
+show_help() {
+    cat << 'EOF'
+USAGE:
+  meta-command <command> [arguments...]   Creates a new meta-command (symlink).
+  ./<symlink> [extra_arguments...]       Executes the encoded command or evolves the symlink.
+
+SPECIAL OPTIONS:
+  --meta-show  Displays the underlying command reconstructed by the symlink without running it.
+
+EXAMPLES:
+  1. Create a meta-command for downloading videos via URL:
+     $ meta-command yt-dlp -F 'https://ok.ru/video/9759549688562'
+     Generates: yt-dlp__-F__https:¨¨ok.ru¨video¨9759549688562 -> meta-command
+
+  2. Oracle SQLPlus connection inside Docker with SQL file redirection:
+     $ meta-command docker exec -i InfraDB sqlplus -L 'sys/welcome1@//localhost:1521/InfraPDB1 as sysdba' '<' 02_formsapp_schema.sql
+     Generates: docker__exec__-i__InfraDB__sqlplus__-L__'sys¨welcome1@¨¨localhost:1521¨InfraPDB1 as sysdba'__<__02_formsapp_schema.sql
+
+FILENAME ENCODING RULES:
+  - Argument spaces are encoded using '__' (double underscore).
+  - Directory and URL slashes ('/') are encoded using '¨'.
+  - Supports input redirection operators ('<') and URL query parameters ('&', '?').
+  - Fully backward compatible with legacy symlink formats ('\_', '++', '%2F', '@', spaces).
+EOF
+}
+
+# -----------------------------------------------------------------------------
+# Function: args_to_symlink
+# Formats positional arguments into a clean, human-readable symlink name.
+# -----------------------------------------------------------------------------
+args_to_symlink() {
+    local name=""
+    for arg in "$@"; do
+        # Replace '/' with '¨'
+        local safe_arg="${arg//\//¨}"
+        
+        # Enclose in single quotes if spaces exist and quotes are missing
+        if [[ "$safe_arg" == *" "* ]] && [[ "$safe_arg" != "'"* ]]; then
+            safe_arg="'$safe_arg'"
+        fi
+        
+        name="${name}__${safe_arg}"
+    done
+
+    name="${name#__}"
+    [[ "$name" == .* ]] && name="_$name"
+
+    printf "%s" "$name"
+}
+
+# =============================================================================
+# CASE 1: Direct invocation from the main script (Creation mode)
+# =============================================================================
+if [[ "$SCRIPT_REAL" == "$SCRIPT_PATH" ]]; then
+
+    if [[ $# -lt 1 ]] || [[ "${1:-}" == "--help" ]] || [[ "${1:-}" == "-h" ]]; then
+        show_help
+        exit 0
+    fi
+
+    SYMLINK_NAME="$(args_to_symlink "$@")"
+    ln -sf "$SCRIPT_REAL" "$SYMLINK_NAME"
+
+    # Invoke the newly created symlink cleanly without duplicating positional arguments
+    exec "./$SYMLINK_NAME"
+fi
+
+# =============================================================================
+# CASE 2: Invocation through a Symlink (Execution and Evolution mode)
+# =============================================================================
+INVOKED_PATH="$(command -v "$0" || readlink -f "$0")"
+
+CURRENT_TARGET="$0"
+TARGET_LINK_PATH=""
+
+while true; do
+    NAME="$(basename "$CURRENT_TARGET")"
+    NAME="${NAME#_}"
+
+    # Expanded detection: includes '___', '\_', '++', and raw spaces (' ')
+    if [[ "$NAME" == *"__"* ]] || [[ "$NAME" == *"++"* ]] || [[ "$NAME" == *"\\_"* ]] || [[ "$NAME" == *"\_"* ]] || [[ "$NAME" == *" "* ]]; then
+        LINK_NAME="$NAME"
+        TARGET_LINK_PATH="$CURRENT_TARGET"
+        break
+    fi
+
+    if [[ -L "$CURRENT_TARGET" ]]; then
+        NEXT_TARGET="$(readlink "$CURRENT_TARGET")"
+        if [[ "$NEXT_TARGET" != /* ]]; then
+            CURRENT_TARGET="$(dirname "$CURRENT_TARGET")/$NEXT_TARGET"
+        else
+            CURRENT_TARGET="$NEXT_TARGET"
+        fi
+    else
+        LINK_NAME="$NAME"
+        TARGET_LINK_PATH="$CURRENT_TARGET"
+        break
+    fi
+done
+
+# -----------------------------------------------------------------------------
+# Syntax Decoding and Legacy Format Migration
+# -----------------------------------------------------------------------------
+RAW_CALL=""
+
+# 1. Support for escaped slash legacy format ('\_')
+if [[ "$LINK_NAME" == *"\\_"* ]] || [[ "$LINK_NAME" == *"\_"* ]]; then
+    TMP_CALL="${LINK_NAME//\\_//}"
+    TMP_CALL="${TMP_CALL//\_//}"
+    RAW_CALL="${TMP_CALL//__/ }"
+
+# 2. Support for raw space legacy format
+elif [[ "$LINK_NAME" == *" "* ]] && [[ "$LINK_NAME" != *"__"* ]]; then
+    RAW_CALL="$LINK_NAME"
+
+# 3. Support for '++' and '%2F' legacy format
+elif [[ "$LINK_NAME" == *"++"* ]]; then
+    RAW_CALL="${LINK_NAME//++/ }"
+    RAW_CALL="${RAW_CALL//%2F//}"
+
+# 4. Current format using '¨' with automatic migration from legacy '@'
+else
+    if [[ "$LINK_NAME" != *"¨"* ]] && [[ "$LINK_NAME" == *"@"* ]]; then
+        RAW_CALL="${LINK_NAME//__/ }"
+        RAW_CALL="${RAW_CALL//@//}"
+    else
+        RAW_CALL="${LINK_NAME//__/ }"
+        RAW_CALL="${RAW_CALL//¨//}"
+    fi
+fi
+
+# -----------------------------------------------------------------------------
+# Fine Parsing with Single-Quote Preservation and Special Character Escaping
+# -----------------------------------------------------------------------------
+SAFE_RAW_CALL="$RAW_CALL"
+SAFE_RAW_CALL="${SAFE_RAW_CALL//&/\\&}"
+SAFE_RAW_CALL="${SAFE_RAW_CALL//\?/\\?}"
+SAFE_RAW_CALL="${SAFE_RAW_CALL//</\\<}"
+SAFE_RAW_CALL="${SAFE_RAW_CALL//>/\\>}"
+SAFE_RAW_CALL="${SAFE_RAW_CALL//|/\\|}"
+SAFE_RAW_CALL="${SAFE_RAW_CALL//;/\\;}"
+SAFE_RAW_CALL="${SAFE_RAW_CALL//(/\\(}"
+SAFE_RAW_CALL="${SAFE_RAW_CALL//)/\\)}"
+
+ARGS=()
+eval "ARGS=( $SAFE_RAW_CALL )"
+
+# -----------------------------------------------------------------------------
+# METADATA INSPECTION (--meta-show)
+# -----------------------------------------------------------------------------
+if [[ "${1:-}" == "--meta-show" ]]; then
+    echo "--------------------------------------------------"
+    echo " Invoked symlink : $(basename "$0")"
+    echo " Resolved symlink: $LINK_NAME"
+    echo " Real command    : ${ARGS[*]}"
+    echo "--------------------------------------------------"
+    exit 0
+fi
+
+# Append extra arguments passed during execution (Evolves the command)
+if [[ $# -gt 0 ]]; then
+    ARGS+=("$@")
+fi
+
+# -----------------------------------------------------------------------------
+# AUTOMATIC RENAMING (Seamless Evolution and Format Migration)
+# -----------------------------------------------------------------------------
+NEW_LINK_NAME="$(args_to_symlink "${ARGS[@]}")"
+
+if [[ -f "$TARGET_LINK_PATH" ]] || [[ -L "$TARGET_LINK_PATH" ]]; then
+    TARGET_DIR="$(dirname "$TARGET_LINK_PATH")"
+    NEW_LINK_PATH="$TARGET_DIR/$NEW_LINK_NAME"
+
+    if [[ "$TARGET_LINK_PATH" != "$NEW_LINK_PATH" ]]; then
+        mv -f "$TARGET_LINK_PATH" "$NEW_LINK_PATH" 2>/dev/null || true
+    fi
+fi
+
+# -----------------------------------------------------------------------------
+# Final Execution of Reconstructed Command
+# -----------------------------------------------------------------------------
+HAS_REDIRECTION=0
+for arg in "${ARGS[@]}"; do
+    if [[ "$arg" == "<" ]]; then
+        HAS_REDIRECTION=1
+        break
+    fi
+done
+
+if [[ $HAS_REDIRECTION -eq 1 ]]; then
+    CMD_STR=""
+    for arg in "${ARGS[@]}"; do
+        if [[ "$arg" == *" "* ]] && [[ "$arg" != "'"* ]]; then
+            CMD_STR="$CMD_STR '$arg'"
+        else
+            CMD_STR="$CMD_STR $arg"
+        fi
+    done
+    exec bash -c "$CMD_STR"
+else
+    exec "${ARGS[0]}" "${ARGS[@]:1}"
+fi
