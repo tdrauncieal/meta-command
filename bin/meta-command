@@ -5,8 +5,8 @@
 # Description: Auto-evolving meta-command script powered by symlinks.
 #              Replaces '/' with '¨' while preserving '@' for connection strings.
 #              Supports raw spaces, single quotes ('...'), input redirection
-#              ('<'), URL query characters ('&', '?'), and full backward
-#              compatibility with older formats ('\_', '++', '%2F', '@', ' ').
+#              ('<'), URL query characters ('&', '?'), friendly aliases (--alias),
+#              and full backward compatibility with older formats.
 # =============================================================================
 
 set -euo pipefail
@@ -21,20 +21,23 @@ SCRIPT_PATH="$(command -v "$0" 2>/dev/null || readlink -f "$0")"
 show_help() {
     cat << 'EOF'
 USAGE:
-  meta-command <command> [arguments...]   Creates a new meta-command (symlink).
-  ./<symlink> [extra_arguments...]       Executes the encoded command or evolves the symlink.
+  meta-command <command> [arguments...] [--alias|-a <name>]   Creates a meta-command and optional alias.
+  ./<symlink|alias> [extra_arguments...]                      Executes or evolves the command.
 
 SPECIAL OPTIONS:
-  --meta-show  Displays the underlying command reconstructed by the symlink without running it.
+  --alias, -a <name>   Creates a clean, user-friendly alias pointing to a hidden backing symlink.
+  --meta-show          Displays the underlying command reconstructed by the symlink without running it.
 
 EXAMPLES:
-  1. Create a meta-command for downloading videos via URL:
-     $ meta-command yt-dlp -F 'https://ok.ru/video/9759549688562'
-     Generates: yt-dlp__-F__https:¨¨ok.ru¨video¨9759549688562 -> meta-command
+  1. Standard meta-command generation (visible symlink):
+     $ meta-command echo Hola Mundo
+     Generates: echo__Hola__Mundo -> meta-command
 
-  2. Oracle SQLPlus connection inside Docker with SQL file redirection:
-     $ meta-command docker exec -i InfraDB sqlplus -L 'sys/welcome1@//localhost:1521/InfraPDB1 as sysdba' '<' 02_formsapp_schema.sql
-     Generates: docker__exec__-i__InfraDB__sqlplus__-L__'sys¨welcome1@¨¨localhost:1521¨InfraPDB1 as sysdba'__<__02_formsapp_schema.sql
+  2. Command with a clean custom alias:
+     $ meta-command echo Hola Mundo --alias sayhi
+     Generates:
+       .echo__Hola__Mundo -> meta-command
+       sayhi -> .echo__Hola__Mundo
 
 FILENAME ENCODING RULES:
   - Argument spaces are encoded using '__' (double underscore).
@@ -78,28 +81,63 @@ if [[ "$SCRIPT_REAL" == "$SCRIPT_PATH" ]]; then
         exit 0
     fi
 
-    SYMLINK_NAME="$(args_to_symlink "$@")"
-    ln -sf "$SCRIPT_REAL" "$SYMLINK_NAME"
+    clean_args=()
+    alias_name=""
+    skip_next=false
 
-    # Invoke the newly created symlink cleanly without duplicating positional arguments
-    exec "./$SYMLINK_NAME"
+    for ((i=1; i<=$#; i++)); do
+        arg="${!i}"
+        if [[ "$skip_next" == true ]]; then
+            skip_next=false
+            continue
+        fi
+        if [[ "$arg" == "--alias" ]] || [[ "$arg" == "-a" ]]; then
+            next_idx=$((i+1))
+            alias_name="${!next_idx:-}"
+            skip_next=true
+        else
+            clean_args+=("$arg")
+        fi
+    done
+
+    if [[ ${#clean_args[@]} -lt 1 ]]; then
+        show_help
+        exit 0
+    fi
+
+    BASE_NAME="$(args_to_symlink "${clean_args[@]}")"
+
+    # If an alias is provided, use a hidden backing symlink and create the alias.
+    # Otherwise, create a normal visible symlink.
+    if [[ -n "$alias_name" ]]; then
+        HIDDEN_NAME=".$BASE_NAME"
+        ln -sf "$SCRIPT_REAL" "$HIDDEN_NAME"
+        ln -sf "$HIDDEN_NAME" "$alias_name"
+        exec "./$alias_name"
+    else
+        ln -sf "$SCRIPT_REAL" "$BASE_NAME"
+        exec "./$BASE_NAME"
+    fi
 fi
 
 # =============================================================================
-# CASE 2: Invocation through a Symlink (Execution and Evolution mode)
+# CASE 2: Invocation through a Symlink or Alias (Execution and Evolution mode)
 # =============================================================================
-INVOKED_PATH="$(command -v "$0" || readlink -f "$0")"
-
+OUTER_LINK_PATH="$0"
 CURRENT_TARGET="$0"
 TARGET_LINK_PATH=""
+LINK_NAME=""
 
 while true; do
     NAME="$(basename "$CURRENT_TARGET")"
-    NAME="${NAME#_}"
+    CLEAN_NAME="$NAME"
+    while [[ "$CLEAN_NAME" == _* ]] || [[ "$CLEAN_NAME" == .* ]]; do
+        CLEAN_NAME="${CLEAN_NAME#_}"
+        CLEAN_NAME="${CLEAN_NAME#.}"
+    done
 
-    # Expanded detection: includes '___', '\_', '++', and raw spaces (' ')
-    if [[ "$NAME" == *"__"* ]] || [[ "$NAME" == *"++"* ]] || [[ "$NAME" == *"\\_"* ]] || [[ "$NAME" == *"\_"* ]] || [[ "$NAME" == *" "* ]]; then
-        LINK_NAME="$NAME"
+    if [[ "$CLEAN_NAME" == *"__"* ]] || [[ "$CLEAN_NAME" == *"++"* ]] || [[ "$CLEAN_NAME" == *"\\_"* ]] || [[ "$CLEAN_NAME" == *"\_"* ]] || [[ "$CLEAN_NAME" == *" "* ]]; then
+        LINK_NAME="$CLEAN_NAME"
         TARGET_LINK_PATH="$CURRENT_TARGET"
         break
     fi
@@ -112,7 +150,7 @@ while true; do
             CURRENT_TARGET="$NEXT_TARGET"
         fi
     else
-        LINK_NAME="$NAME"
+        LINK_NAME="$CLEAN_NAME"
         TARGET_LINK_PATH="$CURRENT_TARGET"
         break
     fi
@@ -170,29 +208,41 @@ eval "ARGS=( $SAFE_RAW_CALL )"
 # -----------------------------------------------------------------------------
 if [[ "${1:-}" == "--meta-show" ]]; then
     echo "--------------------------------------------------"
-    echo " Invoked symlink : $(basename "$0")"
-    echo " Resolved symlink: $LINK_NAME"
+    echo " Invoked symlink : $(basename "$OUTER_LINK_PATH")"
+    echo " Resolved target : $(basename "$TARGET_LINK_PATH")"
     echo " Real command    : ${ARGS[*]}"
     echo "--------------------------------------------------"
     exit 0
 fi
 
-# Append extra arguments passed during execution (Evolves the command)
 if [[ $# -gt 0 ]]; then
     ARGS+=("$@")
 fi
 
 # -----------------------------------------------------------------------------
-# AUTOMATIC RENAMING (Seamless Evolution and Format Migration)
+# AUTOMATIC RENAMING (Seamless Evolution and Alias Synchronization)
 # -----------------------------------------------------------------------------
-NEW_LINK_NAME="$(args_to_symlink "${ARGS[@]}")"
+NEW_BASE_NAME="$(args_to_symlink "${ARGS[@]}")"
 
 if [[ -f "$TARGET_LINK_PATH" ]] || [[ -L "$TARGET_LINK_PATH" ]]; then
     TARGET_DIR="$(dirname "$TARGET_LINK_PATH")"
-    NEW_LINK_PATH="$TARGET_DIR/$NEW_LINK_NAME"
+    
+    # Preserve hidden prefix if the target was hidden (alias structure)
+    TARGET_BASENAME="$(basename "$TARGET_LINK_PATH")"
+    if [[ "$TARGET_BASENAME" == .* ]]; then
+        NEW_TARGET_NAME=".$NEW_BASE_NAME"
+    else
+        NEW_TARGET_NAME="$NEW_BASE_NAME"
+    fi
 
-    if [[ "$TARGET_LINK_PATH" != "$NEW_LINK_PATH" ]]; then
-        mv -f "$TARGET_LINK_PATH" "$NEW_LINK_PATH" 2>/dev/null || true
+    NEW_TARGET_PATH="$TARGET_DIR/$NEW_TARGET_NAME"
+
+    if [[ "$TARGET_LINK_PATH" != "$NEW_TARGET_PATH" ]]; then
+        mv -f "$TARGET_LINK_PATH" "$NEW_TARGET_PATH" 2>/dev/null || true
+    fi
+
+    if [[ "$OUTER_LINK_PATH" != "$TARGET_LINK_PATH" ]] && [[ -L "$OUTER_LINK_PATH" ]]; then
+        ln -sf "$NEW_TARGET_NAME" "$OUTER_LINK_PATH"
     fi
 fi
 
