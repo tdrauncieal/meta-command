@@ -3,16 +3,26 @@
 # =============================================================================
 # Name: meta-command
 # Description: Auto-evolving meta-command script powered by symlinks.
-#              Replaces '/' with '¨' while preserving '@' for connection strings.
-#              Supports raw spaces, single quotes ('...'), input redirection
-#              ('<'), URL query characters ('&', '?'), friendly aliases (--alias),
-#              and full backward compatibility with older formats.
+#              Encodes '/' as Unicode Division Slash '∕' (U+2215) so symlink
+#              names remain valid in POSIX filesystems while preserving '@' and
+#              escaping shell metacharacters during parsing. Preserves
+#              single/double quoted arguments, supports friendly aliases
+#              (--alias), legacy symlink import (--import), shell builtins like
+#              'source'/'.', and backward compatibility with '%2F', '¨', '++',
+#              and '\_'.
 # =============================================================================
 
 set -euo pipefail
 
+SLASH_CHAR="∕" # U+2215 Division Slash
+
 SCRIPT_REAL="$(readlink -f "$0")"
-SCRIPT_PATH="$(command -v "$0" 2>/dev/null || readlink -f "$0")"
+SCRIPT_CMD="$(command -v "$0" 2>/dev/null || true)"
+if [[ -n "$SCRIPT_CMD" ]]; then
+    SCRIPT_CMD_REAL="$(readlink -f "$SCRIPT_CMD" 2>/dev/null || echo "$SCRIPT_CMD")"
+else
+    SCRIPT_CMD_REAL="$SCRIPT_REAL"
+fi
 
 # -----------------------------------------------------------------------------
 # Function: show_help
@@ -22,16 +32,18 @@ show_help() {
     cat << 'EOF'
 USAGE:
   meta-command <command> [arguments...] [--alias|-a <name>]   Creates a meta-command and optional alias.
+  meta-command --import|-i [options] [directory]              Migrates legacy symlinks via meta-import.
   ./<symlink|alias> [extra_arguments...]                      Executes or evolves the command.
 
 SPECIAL OPTIONS:
   --alias, -a <name>   Creates a clean, user-friendly alias pointing to a hidden backing symlink.
+  --import, -i         Invokes meta-import to migrate legacy symlink formats in place.
   --meta-show          Displays the underlying command reconstructed by the symlink without running it.
 
 EXAMPLES:
   1. Standard meta-command generation (visible symlink):
-     $ meta-command echo Hola Mundo
-     Generates: echo__Hola__Mundo -> meta-command
+     $ meta-command ssh -T ubuntu@192.168.100.17 'cdrskin dev=/dev/sr0 blank=all'
+     Generates: ssh__-T__ubuntu@192.168.100.17__'cdrskin dev=∕dev∕sr0 blank=all' -> meta-command
 
   2. Command with a clean custom alias:
      $ meta-command echo Hola Mundo --alias sayhi
@@ -41,27 +53,83 @@ EXAMPLES:
 
 FILENAME ENCODING RULES:
   - Argument spaces are encoded using '__' (double underscore).
-  - Directory and URL slashes ('/') are encoded using '¨'.
-  - Supports input redirection operators ('<') and URL query parameters ('&', '?').
-  - Fully backward compatible with legacy symlink formats ('\_', '++', '%2F', '@', spaces).
+  - Slashes ('/') are encoded as '∕' (U+2215 Division Slash) for valid filenames.
+  - '@' is preserved directly; quoted arguments keep single-quote wrapping.
+  - Legacy '%2F' and '¨' tokens are decoded back to '/' automatically.
+  - Shell metacharacters are escaped on decode outside single-quoted segments.
 EOF
 }
 
 # -----------------------------------------------------------------------------
+# Function: escape_shell_chars
+# Escapes special shell metacharacters outside single-quoted segments so
+# eval cannot interpret them while preserving single-quoted arguments intact.
+# -----------------------------------------------------------------------------
+escape_shell_chars() {
+    local s="$1"
+    local out=""
+    local in_single=0
+    local i ch
+
+    for ((i=0; i<${#s}; i++)); do
+        ch="${s:i:1}"
+        if [[ "$ch" == "'" ]]; then
+            if [[ $in_single -eq 0 ]]; then
+                in_single=1
+            else
+                in_single=0
+            fi
+            out+="$ch"
+        elif [[ $in_single -eq 1 ]]; then
+            out+="$ch"
+        else
+            case "$ch" in
+                \\|'&'|'?'|'<'|'>'|'|'|';'|'('|')'|'$'|'`')
+                    out+="\\$ch"
+                    ;;
+                *)
+                    out+="$ch"
+                    ;;
+            esac
+        fi
+    done
+
+    printf "%s" "$out"
+}
+
+# -----------------------------------------------------------------------------
+# Function: format_cmd_display
+# Formats an argument list for readable output, preserving quotes on arguments
+# that contain spaces, tabs, or quote characters.
+# -----------------------------------------------------------------------------
+format_cmd_display() {
+    local formatted=""
+    local a q
+    for a in "$@"; do
+        if [[ "$a" == *" "* ]] || [[ "$a" == *$'\t'* ]] || [[ "$a" == *'"'* ]] || [[ "$a" == *"'"* ]]; then
+            q="${a//\'/\'\\\'\'}"
+            formatted+=" '${q}'"
+        else
+            formatted+=" ${a}"
+        fi
+    done
+    printf "%s" "${formatted# }"
+}
+
+# -----------------------------------------------------------------------------
 # Function: args_to_symlink
-# Formats positional arguments into a clean, human-readable symlink name.
+# Formats positional arguments into a valid, reversible symlink name while
+# preserving quoted arguments without injecting backslashes inside quotes.
 # -----------------------------------------------------------------------------
 args_to_symlink() {
     local name=""
+    local arg safe_arg quoted
     for arg in "$@"; do
-        # Replace '/' with '¨'
-        local safe_arg="${arg//\//¨}"
-        
-        # Enclose in single quotes if spaces exist and quotes are missing
-        if [[ "$safe_arg" == *" "* ]] && [[ "$safe_arg" != "'"* ]]; then
-            safe_arg="'$safe_arg'"
+        safe_arg="${arg//\//$SLASH_CHAR}"
+        if [[ "$safe_arg" == *" "* ]] || [[ "$safe_arg" == *$'\t'* ]] || [[ "$safe_arg" == *'"'* ]] || [[ "$safe_arg" == *"'"* ]]; then
+            quoted="${safe_arg//\'/\'\\\'\'}"
+            safe_arg="'${quoted}'"
         fi
-        
         name="${name}__${safe_arg}"
     done
 
@@ -72,13 +140,27 @@ args_to_symlink() {
 }
 
 # =============================================================================
-# CASE 1: Direct invocation from the main script (Creation mode)
+# CASE 1: Direct invocation from the main script (Creation / Import mode)
 # =============================================================================
-if [[ "$SCRIPT_REAL" == "$SCRIPT_PATH" ]]; then
+if [[ "$SCRIPT_REAL" == "$SCRIPT_CMD_REAL" ]] && [[ "$(basename "$0")" == "meta-command"* ]]; then
 
     if [[ $# -lt 1 ]] || [[ "${1:-}" == "--help" ]] || [[ "${1:-}" == "-h" ]]; then
         show_help
         exit 0
+    fi
+
+    if [[ "${1:-}" == "--import" ]] || [[ "${1:-}" == "-i" ]]; then
+        shift
+        SCRIPT_DIR="$(dirname "$SCRIPT_REAL")"
+        IMPORTER="$SCRIPT_DIR/meta-import"
+        if [[ ! -x "$IMPORTER" ]]; then
+            IMPORTER="$(command -v meta-import 2>/dev/null || true)"
+        fi
+        if [[ -z "$IMPORTER" ]]; then
+            echo "meta-command: meta-import not found" >&2
+            exit 1
+        fi
+        exec "$IMPORTER" --meta-bin "$SCRIPT_REAL" "$@"
     fi
 
     clean_args=()
@@ -107,8 +189,6 @@ if [[ "$SCRIPT_REAL" == "$SCRIPT_PATH" ]]; then
 
     BASE_NAME="$(args_to_symlink "${clean_args[@]}")"
 
-    # If an alias is provided, use a hidden backing symlink and create the alias.
-    # Otherwise, create a normal visible symlink.
     if [[ -n "$alias_name" ]]; then
         HIDDEN_NAME=".$BASE_NAME"
         ln -sf "$SCRIPT_REAL" "$HIDDEN_NAME"
@@ -161,44 +241,27 @@ done
 # -----------------------------------------------------------------------------
 RAW_CALL=""
 
-# 1. Support for escaped slash legacy format ('\_')
 if [[ "$LINK_NAME" == *"\\_"* ]] || [[ "$LINK_NAME" == *"\_"* ]]; then
     TMP_CALL="${LINK_NAME//\\_//}"
     TMP_CALL="${TMP_CALL//\_//}"
     RAW_CALL="${TMP_CALL//__/ }"
-
-# 2. Support for raw space legacy format
 elif [[ "$LINK_NAME" == *" "* ]] && [[ "$LINK_NAME" != *"__"* ]]; then
     RAW_CALL="$LINK_NAME"
-
-# 3. Support for '++' and '%2F' legacy format
 elif [[ "$LINK_NAME" == *"++"* ]]; then
     RAW_CALL="${LINK_NAME//++/ }"
-    RAW_CALL="${RAW_CALL//%2F//}"
-
-# 4. Current format using '¨' with automatic migration from legacy '@'
 else
-    if [[ "$LINK_NAME" != *"¨"* ]] && [[ "$LINK_NAME" == *"@"* ]]; then
-        RAW_CALL="${LINK_NAME//__/ }"
-        RAW_CALL="${RAW_CALL//@//}"
-    else
-        RAW_CALL="${LINK_NAME//__/ }"
-        RAW_CALL="${RAW_CALL//¨//}"
-    fi
+    RAW_CALL="${LINK_NAME//__/ }"
 fi
+
+# Restore literal '/' from U+2215 Division Slash and legacy tokens
+RAW_CALL="${RAW_CALL//$SLASH_CHAR//}"
+RAW_CALL="${RAW_CALL//%2F//}"
+RAW_CALL="${RAW_CALL//¨//}"
 
 # -----------------------------------------------------------------------------
 # Fine Parsing with Single-Quote Preservation and Special Character Escaping
 # -----------------------------------------------------------------------------
-SAFE_RAW_CALL="$RAW_CALL"
-SAFE_RAW_CALL="${SAFE_RAW_CALL//&/\\&}"
-SAFE_RAW_CALL="${SAFE_RAW_CALL//\?/\\?}"
-SAFE_RAW_CALL="${SAFE_RAW_CALL//</\\<}"
-SAFE_RAW_CALL="${SAFE_RAW_CALL//>/\\>}"
-SAFE_RAW_CALL="${SAFE_RAW_CALL//|/\\|}"
-SAFE_RAW_CALL="${SAFE_RAW_CALL//;/\\;}"
-SAFE_RAW_CALL="${SAFE_RAW_CALL//(/\\(}"
-SAFE_RAW_CALL="${SAFE_RAW_CALL//)/\\)}"
+SAFE_RAW_CALL="$(escape_shell_chars "$RAW_CALL")"
 
 ARGS=()
 eval "ARGS=( $SAFE_RAW_CALL )"
@@ -210,7 +273,7 @@ if [[ "${1:-}" == "--meta-show" ]]; then
     echo "--------------------------------------------------"
     echo " Invoked symlink : $(basename "$OUTER_LINK_PATH")"
     echo " Resolved target : $(basename "$TARGET_LINK_PATH")"
-    echo " Real command    : ${ARGS[*]}"
+    echo " Real command    : $(format_cmd_display "${ARGS[@]-}")"
     echo "--------------------------------------------------"
     exit 0
 fi
@@ -222,12 +285,12 @@ fi
 # -----------------------------------------------------------------------------
 # AUTOMATIC RENAMING (Seamless Evolution and Alias Synchronization)
 # -----------------------------------------------------------------------------
-NEW_BASE_NAME="$(args_to_symlink "${ARGS[@]}")"
+NEW_BASE_NAME="$(args_to_symlink "${ARGS[@]-}")"
+TARGET_REAL="$(readlink -f "$TARGET_LINK_PATH" 2>/dev/null || true)"
 
-if [[ -f "$TARGET_LINK_PATH" ]] || [[ -L "$TARGET_LINK_PATH" ]]; then
+if [[ "$TARGET_REAL" != "$SCRIPT_REAL" ]] && [[ -L "$TARGET_LINK_PATH" ]]; then
     TARGET_DIR="$(dirname "$TARGET_LINK_PATH")"
-    
-    # Preserve hidden prefix if the target was hidden (alias structure)
+
     TARGET_BASENAME="$(basename "$TARGET_LINK_PATH")"
     if [[ "$TARGET_BASENAME" == .* ]]; then
         NEW_TARGET_NAME=".$NEW_BASE_NAME"
@@ -249,6 +312,11 @@ fi
 # -----------------------------------------------------------------------------
 # Final Execution of Reconstructed Command
 # -----------------------------------------------------------------------------
+if [[ ${#ARGS[@]} -eq 0 ]]; then
+    echo "meta-command: empty command reconstructed from $LINK_NAME" >&2
+    exit 1
+fi
+
 HAS_REDIRECTION=0
 for arg in "${ARGS[@]}"; do
     if [[ "$arg" == "<" ]]; then
@@ -257,15 +325,17 @@ for arg in "${ARGS[@]}"; do
     fi
 done
 
-if [[ $HAS_REDIRECTION -eq 1 ]]; then
-    CMD_STR=""
-    for arg in "${ARGS[@]}"; do
-        if [[ "$arg" == *" "* ]] && [[ "$arg" != "'"* ]]; then
-            CMD_STR="$CMD_STR '$arg'"
-        else
-            CMD_STR="$CMD_STR $arg"
-        fi
-    done
+if [[ "${ARGS[0]}" == "source" ]] || [[ "${ARGS[0]}" == "." ]]; then
+    CMD_STR="$(format_cmd_display "${ARGS[@]}")"
+    {
+        echo "meta-command: cannot run '${ARGS[0]}' from a symlink in the parent shell."
+        echo "Child processes cannot modify the calling shell's environment, PATH, or prompt."
+        echo "Run it in your current shell instead:"
+        echo "  ${CMD_STR}"
+    } >&2
+    exit 1
+elif [[ $HAS_REDIRECTION -eq 1 ]]; then
+    CMD_STR="$(format_cmd_display "${ARGS[@]}")"
     exec bash -c "$CMD_STR"
 else
     exec "${ARGS[0]}" "${ARGS[@]:1}"

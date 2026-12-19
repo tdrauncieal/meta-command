@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+
+# =============================================================================
+# Name: meta-import
+# Description: Imports and migrates existing meta-command symlinks that used
+#              legacy character substitutions ('¨', '++', '\_', '%2F', raw
+#              spaces, or legacy '@') into the current '∕' (U+2215) / '__'
+#              format without clobbering legitimate underscores in legacy paths.
+# =============================================================================
+
+set -euo pipefail
+
+SLASH_CHAR="∕" # U+2215 Division Slash
+
+DRY_RUN=false
+TARGET_DIR="."
+META_BIN=""
+CREATE_ALIAS=""
+
+usage() {
+    cat << 'EOF'
+USAGE:
+  meta-import [options] [directory]
+
+OPTIONS:
+  --meta-bin <path>   Path to the meta-command binary (auto-detected if omitted).
+  --alias, -a <name>  When migrating a matching link, create an alias pointing to it.
+  --dry-run, -n       Preview planned migrations without modifying the filesystem.
+  -h, --help          Show this help message.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --meta-bin)
+            META_BIN="${2:-}"
+            shift 2
+            ;;
+        --alias|-a)
+            CREATE_ALIAS="${2:-}"
+            shift 2
+            ;;
+        --dry-run|-n)
+            DRY_RUN=true
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            TARGET_DIR="$1"
+            shift
+            ;;
+    esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+if [[ -z "$META_BIN" ]]; then
+    if [[ -x "$SCRIPT_DIR/meta-command" ]]; then
+        META_BIN="$(readlink -f "$SCRIPT_DIR/meta-command")"
+    elif command -v meta-command >/dev/null 2>&1; then
+        META_BIN="$(readlink -f "$(command -v meta-command)")"
+    else
+        echo "meta-import: could not locate meta-command binary" >&2
+        exit 1
+    fi
+fi
+
+escape_shell_chars() {
+    local s="$1"
+    local out=""
+    local in_single=0
+    local i ch
+
+    for ((i=0; i<${#s}; i++)); do
+        ch="${s:i:1}"
+        if [[ "$ch" == "'" ]]; then
+            if [[ $in_single -eq 0 ]]; then
+                in_single=1
+            else
+                in_single=0
+            fi
+            out+="$ch"
+        elif [[ $in_single -eq 1 ]]; then
+            out+="$ch"
+        else
+            case "$ch" in
+                \\|'&'|'?'|'<'|'>'|'|'|';'|'('|')'|'$'|'`')
+                    out+="\\$ch"
+                    ;;
+                *)
+                    out+="$ch"
+                    ;;
+            esac
+        fi
+    done
+
+    printf "%s" "$out"
+}
+
+format_cmd_display() {
+    local formatted=""
+    local a q
+    for a in "$@"; do
+        if [[ "$a" == *" "* ]] || [[ "$a" == *$'\t'* ]] || [[ "$a" == *'"'* ]] || [[ "$a" == *"'"* ]]; then
+            q="${a//\'/\'\\\'\'}"
+            formatted+=" '${q}'"
+        else
+            formatted+=" ${a}"
+        fi
+    done
+    printf "%s" "${formatted# }"
+}
+
+args_to_symlink() {
+    local name=""
+    local arg safe_arg quoted
+    for arg in "$@"; do
+        safe_arg="${arg//\//$SLASH_CHAR}"
+        if [[ "$safe_arg" == *" "* ]] || [[ "$safe_arg" == *$'\t'* ]] || [[ "$safe_arg" == *'"'* ]] || [[ "$safe_arg" == *"'"* ]]; then
+            quoted="${safe_arg//\'/\'\\\'\'}"
+            safe_arg="'${quoted}'"
+        fi
+        name="${name}__${safe_arg}"
+    done
+    name="${name#__}"
+    [[ "$name" == .* ]] && name="_$name"
+    printf "%s" "$name"
+}
+
+points_to_meta_command() {
+    local path="$1"
+    local hops=0
+    local cur="$path"
+    while [[ -L "$cur" ]] && [[ $hops -lt 16 ]]; do
+        local resolved
+        resolved="$(readlink -f "$cur" 2>/dev/null || true)"
+        if [[ "$resolved" == "$META_BIN" ]]; then
+            return 0
+        fi
+        local target
+        target="$(readlink "$cur")"
+        if [[ "$target" != /* ]]; then
+            cur="$(dirname "$cur")/$target"
+        else
+            cur="$target"
+        fi
+        hops=$((hops + 1))
+    done
+    return 1
+}
+
+decode_legacy_name() {
+    local link_name="$1"
+    local clean="$link_name"
+    while [[ "$clean" == _* ]] || [[ "$clean" == .* ]]; do
+        clean="${clean#_}"
+        clean="${clean#.}"
+    done
+
+    NEEDS_REVIEW=false
+    local raw=""
+
+    if [[ "$clean" == *"\\_"* ]] || [[ "$clean" == *"\_"* ]]; then
+        local candidate="${clean//\\\_//}"
+        candidate="${candidate//\_//}"
+        candidate="${candidate//__/ }"
+        local test_path="${candidate##* }"
+        test_path="${test_path#\'}"
+        test_path="${test_path%\'}"
+        if [[ -e "$test_path" ]]; then
+            raw="$candidate"
+        else
+            NEEDS_REVIEW=true
+            raw="${clean//__/ }"
+        fi
+    elif [[ "$clean" == *" "* ]] && [[ "$clean" != *"__"* ]]; then
+        raw="$clean"
+    elif [[ "$clean" == *"++"* ]]; then
+        raw="${clean//++/ }"
+    else
+        if [[ "$clean" != *"¨"* ]] && [[ "$clean" == *"@"* ]]; then
+            raw="${clean//__/ }"
+            raw="${raw//@//}"
+        else
+            raw="${clean//__/ }"
+        fi
+    fi
+
+    raw="${raw//$SLASH_CHAR//}"
+    raw="${raw//%2F//}"
+    raw="${raw//¨//}"
+
+    local safe_raw
+    safe_raw="$(escape_shell_chars "$raw")"
+    ARGS=()
+    eval "ARGS=( $safe_raw )"
+}
+
+if [[ ! -d "$TARGET_DIR" ]]; then
+    echo "meta-import: directory not found: $TARGET_DIR" >&2
+    exit 1
+fi
+
+imported=0
+reviewed=0
+skipped=0
+
+while IFS= read -r -d '' entry; do
+    [[ -L "$entry" ]] || continue
+    points_to_meta_command "$entry" || continue
+
+    base="$(basename "$entry")"
+    was_hidden=false
+    [[ "$base" == .* ]] && was_hidden=true
+
+    ARGS=()
+    NEEDS_REVIEW=false
+    decode_legacy_name "$base"
+    if [[ ${#ARGS[@]} -eq 0 ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+            printf "[skip]    %s (empty decoded args)\n" "$base"
+        fi
+        skipped=$((skipped + 1))
+        continue
+    fi
+
+    new_base="$(args_to_symlink "${ARGS[@]}")"
+    if [[ -n "$CREATE_ALIAS" ]] || [[ "$was_hidden" == true ]]; then
+        new_name=".$new_base"
+    else
+        new_name="$new_base"
+    fi
+
+    new_path="$TARGET_DIR/$new_name"
+    cmd_preview="$(format_cmd_display "${ARGS[@]}")"
+
+    if [[ "$NEEDS_REVIEW" == true ]]; then
+        reviewed=$((reviewed + 1))
+        if [[ "$DRY_RUN" == true ]]; then
+            printf "[review]  %s\n          -> %s\n          cmd: %s\n" "$base" "$new_name" "$cmd_preview"
+        else
+            printf "[review]  skipped ambiguous legacy name: %s\n" "$base"
+        fi
+        continue
+    fi
+
+    if [[ "$entry" != "$new_path" ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+            printf "[migrate] %s\n          -> %s\n          cmd: %s\n" "$base" "$new_name" "$cmd_preview"
+        else
+            if [[ -e "$new_path" ]] || [[ -L "$new_path" ]]; then
+                printf "[conflict] target already exists, skipping: %s -> %s\n" "$base" "$new_name" >&2
+                skipped=$((skipped + 1))
+                continue
+            fi
+            ln -sf "$META_BIN" "$new_path"
+            while IFS= read -r -d '' sibling; do
+                [[ -L "$sibling" ]] || continue
+                if [[ "$(readlink "$sibling")" == "$base" ]]; then
+                    ln -sf "$new_name" "$sibling"
+                fi
+            done < <(find "$TARGET_DIR" -maxdepth 1 -type l -print0)
+            rm -f "$entry"
+            printf "[imported] %s -> %s\n" "$base" "$new_name"
+        fi
+        imported=$((imported + 1))
+    else
+        if [[ "$DRY_RUN" == true ]]; then
+            printf "[skip]    %s (already normalized)\n" "$base"
+        fi
+        skipped=$((skipped + 1))
+    fi
+
+    if [[ -n "$CREATE_ALIAS" ]]; then
+        alias_path="$TARGET_DIR/$CREATE_ALIAS"
+        if [[ "$DRY_RUN" == true ]]; then
+            printf "[alias]   %s -> %s\n" "$CREATE_ALIAS" "$new_name"
+        else
+            ln -sf "$new_name" "$alias_path"
+        fi
+    fi
+done < <(find "$TARGET_DIR" -maxdepth 1 -type l -print0)
+
+printf "meta-import summary: imported=%d reviewed=%d skipped=%d (dir=%s, dry_run=%s)\n" \
+    "$imported" "$reviewed" "$skipped" "$TARGET_DIR" "$DRY_RUN"

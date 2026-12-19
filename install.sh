@@ -1,66 +1,58 @@
 #!/usr/bin/env bash
 
 # =============================================================================
-# Local user-level installer for meta-command
-# Installs to ~/.local/bin without requiring root superuser privileges.
+# Name: install.sh
+# Description: Installs meta-command and meta-import into the same directory
+#              on PATH (default: ~/.local/bin).
 # =============================================================================
 
 set -euo pipefail
 
-INSTALL_DIR="$HOME/.local/bin"
-SCRIPT_SRC="$(dirname "$(readlink -f "$0")")/bin/meta-command"
-BASHRC="$HOME/.bashrc"
+REPO_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+BIN_SRC_DIR="$REPO_DIR/bin"
+INSTALL_DIR="${1:-${INSTALL_DIR:-$HOME/.local/bin}}"
 
-echo "==> Installing meta-command into $INSTALL_DIR..."
+TOOLS=("meta-command" "meta-import")
+
+usage() {
+    cat << 'EOF'
+USAGE:
+  ./install.sh [install_dir]
+
+ENVIRONMENT:
+  INSTALL_DIR   Target directory on PATH (default: ~/.local/bin)
+EOF
+}
+
+if [[ "${1:-}" == "-h" ]] || [[ "${1:-}" == "--help" ]]; then
+    usage
+    exit 0
+fi
+
+for tool in "${TOOLS[@]}"; do
+    src="$BIN_SRC_DIR/$tool"
+    if [[ ! -f "$src" ]]; then
+        echo "install.sh: missing source script: $src" >&2
+        exit 1
+    fi
+done
 
 mkdir -p "$INSTALL_DIR"
-cp -f "$SCRIPT_SRC" "$INSTALL_DIR/meta-command"
-chmod +x "$INSTALL_DIR/meta-command"
 
-if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
-    echo "==> Adding $INSTALL_DIR to PATH in$BASHRC..."
-    echo '' >> "$BASHRC"
-    echo '# Added by meta-command installer' >> "$BASHRC"
-    echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$BASHRC"
-fi
+for tool in "${TOOLS[@]}"; do
+    src="$BIN_SRC_DIR/$tool"
+    dest="$INSTALL_DIR/$tool"
+    chmod +x "$src"
+    ln -sf "$src" "$dest"
+    echo "installed: $dest -> $src"
+done
 
-COMPLETION_MARKER="# Dynamic completion for meta-commands"
-
-if ! grep -q "$COMPLETION_MARKER" "$BASHRC" 2>/dev/null; then
-    echo "==> Adding shell completion rules to $BASHRC..."
-    cat << 'EOT' >> "$BASHRC"
-
-# Dynamic completion for meta-commands
-_meta_command_completion() {
-    local cur="${COMP_WORDS[COMP_CWORD]}"
-    local cmd="${COMP_WORDS[0]}"
-
-    local target="$cmd"
-    while [[ -L "$target" ]]; do
-        local link_target
-        link_target="$(readlink "$target" 2>/dev/null || true)"
-        if [[ "$link_target" != /* ]]; then
-            target="$(dirname "$target")/$link_target"
-        else
-            target="$link_target"
-        fi
-    done
-
-    local name="$(basename "$target")"
-    local cmd_name="$(basename "$cmd")"
-
-    if [[ "$cmd_name" == *"__"* ]] || [[ "$cmd_name" == *"++"* ]] \vert{}\vert{} [[ "$cmd_name" == *"\\_"* ]] || \
-       [[ "$name" == *"__"* ]]     || [[ "$name" == *"++"* ]]     \vert{}\vert{} [[ "$name" == *"\\_"* ]]; then
-        COMPREPLY=( $(compgen -W "--meta-show" -- "$cur") )
-        return 0
-    fi
-}
-complete -F _meta_command_completion -D
-EOT
-fi
-
-echo "--------------------------------------------------------"
-echo " Installation completed successfully!"
-echo " To apply changes to your current shell session, run:"
-echo "   source ~/.bashrc"
-echo "--------------------------------------------------------"
+case ":$PATH:" in
+    *":$INSTALL_DIR:"*) ;;
+    *)
+        echo ""
+        echo "WARNING: '$INSTALL_DIR' is not currently in your PATH."
+        echo "Add it to your shell config (e.g. ~/.bashrc or ~/.zshrc):"
+        echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
+        ;;
+esac
